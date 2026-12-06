@@ -80,7 +80,7 @@ args = "--mmproj /home/karlos/models/gemma-4-12b/mmproj-BF16.gguf"
 name = "Gemma 4 12B (vision)"
 ```
 
-Keys under `[defaults]` apply to every model. Keys under `[models."rel/path.gguf"]` are appended after the defaults for that model only. The optional `name` key overrides the display label in the picker menu; without it the filename without `.gguf` is used.
+Keys under `[defaults]` apply to every model. Keys under `[models."rel/path.gguf"]` are appended after the defaults for that model only. The optional `name` key overrides the display label in the picker menu; without it the filename without `.gguf` is used. The optional `bin` key runs that model on a different llama-server binary (absolute path or `~`), for models that need a fork; it is written to `current.env` as `LLAMA_BIN`, and the unit falls back to `~/llama-mtp/build/bin/llama-server` without it.
 
 The `models_dir` path supports `~` expansion. Model paths in the menu are relative to this directory. Paths inside a per-model `args` string (such as `--mmproj`) are passed to llama-server verbatim with no shell, so they must be absolute: `~` and `$HOME` are not expanded there.
 

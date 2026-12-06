@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """aget-state-tray — llama-server state indicator with model picker."""
 
+import ctypes
 import os
 import subprocess
 import sys
@@ -19,6 +20,7 @@ MANAGER_SERVICE = "org.freedesktop.systemd1"
 MANAGER_PATH = "/org/freedesktop/systemd1"
 MANAGER_IFACE = "org.freedesktop.systemd1.Manager"
 UNIT_IFACE = "org.freedesktop.systemd1.Unit"
+SERVICE_IFACE = "org.freedesktop.systemd1.Service"
 PROPS_IFACE = "org.freedesktop.DBus.Properties"
 
 CONFIG_DIR = Path.home() / ".config" / "llama-server"
@@ -27,6 +29,7 @@ CURRENT_ENV = CONFIG_DIR / "current.env"
 
 ICON_SIZE = 64
 VRAM_POLL_MS = 5_000
+GIB = 1024 ** 3
 
 
 class VisualState(Enum):
@@ -90,6 +93,7 @@ class Config:
     default_args: str = ""
     model_args: dict[str, str] = field(default_factory=dict)
     model_names: dict[str, str] = field(default_factory=dict)
+    model_bins: dict[str, str] = field(default_factory=dict)
 
 
 def load_config(path: Path) -> Config:
@@ -102,16 +106,19 @@ def load_config(path: Path) -> Config:
         default_args = data.get("defaults", {}).get("args", "")
         model_args: dict[str, str] = {}
         model_names: dict[str, str] = {}
+        model_bins: dict[str, str] = {}
         for rel, entry in data.get("models", {}).items():
             if isinstance(entry, dict):
                 if "args" in entry:
                     model_args[rel] = entry["args"]
                 if "name" in entry:
                     model_names[rel] = entry["name"]
+                if "bin" in entry:
+                    model_bins[rel] = os.path.expanduser(entry["bin"])
     except (OSError, tomllib.TOMLDecodeError, TypeError, AttributeError) as exc:
         print(f"aget-state-tray: cannot read {path}: {exc}", file=sys.stderr)
         return fallback
-    return Config(models_dir, default_args, model_args, model_names)
+    return Config(models_dir, default_args, model_args, model_names, model_bins)
 
 
 def compose_args(config: Config, rel_path: str) -> str:
@@ -125,9 +132,12 @@ def display_name(config: Config, rel_path: str) -> str:
     return config.model_names.get(rel_path) or Path(rel_path).name.removesuffix(".gguf")
 
 
-def render_env(model_abs: str, args: str) -> str:
-    """Render the EnvironmentFile systemd reads at service start."""
-    return f"LLAMA_MODEL={model_abs}\nLLAMA_ARGS={args}\n"
+def render_env(model_abs: str, args: str, bin: str = "") -> str:
+    """Render the EnvironmentFile systemd reads at service start. LLAMA_BIN is
+    only written for models with a `bin` override; the unit falls back to the
+    default llama-server when it is absent."""
+    text = f"LLAMA_MODEL={model_abs}\nLLAMA_ARGS={args}\n"
+    return text + f"LLAMA_BIN={bin}\n" if bin else text
 
 
 def parse_env(text: str) -> tuple[str, str]:
@@ -142,11 +152,11 @@ def parse_env(text: str) -> tuple[str, str]:
     return model, args
 
 
-def write_env(path: Path, model_abs: str, args: str) -> None:
+def write_env(path: Path, model_abs: str, args: str, bin: str = "") -> None:
     """Atomically write current.env (temp file + rename), creating parents."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(render_env(model_abs, args))
+    tmp.write_text(render_env(model_abs, args, bin))
     tmp.replace(path)
 
 
@@ -175,8 +185,11 @@ def parse_vram(output: str) -> tuple[float, float] | None:
         return None
 
 
-def read_vram() -> tuple[float, float] | None:
-    """Query nvidia-smi for VRAM usage. Returns (used_gb, total_gb) or None."""
+def read_vram_smi() -> tuple[float, float] | None:
+    """Whole-GPU (used_gb, total_gb) by spawning nvidia-smi.
+
+    ~20 ms per call with the dGPU awake, ~500 ms when it is idle (the spawn
+    wakes it). Fallback path only — see Nvml below."""
     try:
         result = subprocess.run(
             ["nvidia-smi", "--query-gpu=memory.used,memory.total",
@@ -186,6 +199,110 @@ def read_vram() -> tuple[float, float] | None:
         return parse_vram(result.stdout)
     except (subprocess.SubprocessError, OSError):
         return None
+
+
+class _NvmlMemory(ctypes.Structure):
+    _fields_ = [("total", ctypes.c_ulonglong),
+                ("free", ctypes.c_ulonglong),
+                ("used", ctypes.c_ulonglong)]
+
+
+class _NvmlProcessInfo(ctypes.Structure):
+    _fields_ = [("pid", ctypes.c_uint),
+                ("used_gpu_memory", ctypes.c_ulonglong),
+                ("gpu_instance_id", ctypes.c_uint),
+                ("compute_instance_id", ctypes.c_uint)]
+
+
+NVML_MAX_PROCS = 64
+
+
+class Nvml:
+    """Lazy ctypes binding to libnvidia-ml.so.1, device 0.
+
+    Replaces a nvidia-smi subprocess on the 5 s poll: ~0.09 ms per read instead
+    of ~20 ms, and no process spawn. It also answers the question nvidia-smi
+    cannot answer cheaply — how much VRAM *this* pid holds. Needs no extra
+    Python dependency. Init is attempted once; on any failure the instance
+    latches to unavailable and every method returns None, so callers drop back
+    to nvidia-smi.
+    """
+
+    def __init__(self) -> None:
+        self._lib: ctypes.CDLL | None = None
+        self._handle: ctypes.c_void_p | None = None
+        self._tried = False
+
+    def _ready(self) -> bool:
+        if self._tried:
+            return self._lib is not None
+        self._tried = True
+        try:
+            lib = ctypes.CDLL("libnvidia-ml.so.1")
+            if lib.nvmlInit_v2() != 0:
+                return False
+            handle = ctypes.c_void_p()
+            if lib.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(handle)) != 0:
+                return False
+        except (OSError, AttributeError):
+            return False
+        self._lib, self._handle = lib, handle
+        return True
+
+    def memory(self) -> tuple[float, float] | None:
+        """Whole-device (used_gb, total_gb), or None if NVML is unavailable."""
+        if not self._ready():
+            return None
+        mem = _NvmlMemory()
+        try:
+            if self._lib.nvmlDeviceGetMemoryInfo(self._handle, ctypes.byref(mem)) != 0:
+                return None
+        except AttributeError:  # symbol absent on an unexpected libnvidia-ml
+            return None
+        return mem.used / GIB, mem.total / GIB
+
+    def process_memory(self, pid: int) -> float | None:
+        """VRAM in GB attributed to `pid`. None if NVML is unavailable or the
+        pid holds no GPU allocation yet (model still loading, or process gone)."""
+        if not self._ready():
+            return None
+        count = ctypes.c_uint(NVML_MAX_PROCS)
+        procs = (_NvmlProcessInfo * NVML_MAX_PROCS)()
+        try:
+            # _v3 only exists on reasonably current drivers; older ones expose
+            # _v2 with a different struct, so treat its absence as "unknown"
+            # and let the caller fall back to the whole-device figure.
+            rc = self._lib.nvmlDeviceGetComputeRunningProcesses_v3(
+                self._handle, ctypes.byref(count), procs)
+        except AttributeError:
+            return None
+        if rc != 0:
+            return None
+        for i in range(min(count.value, NVML_MAX_PROCS)):
+            if procs[i].pid == pid:
+                return procs[i].used_gpu_memory / GIB
+        return None
+
+
+NVML = Nvml()
+
+
+def read_vram(pid: int = 0) -> tuple[float, float] | None:
+    """(used_gb, total_gb) for the GPU, or None if it cannot be read.
+
+    When `pid` is a live llama-server and NVML can attribute memory to it,
+    used_gb is that process's own footprint rather than the whole device's.
+    Otherwise a game or the compositor would be reported as llama-server's
+    VRAM — on this box the dGPU routinely holds several GB that is not ours."""
+    device = NVML.memory()
+    if device is None:
+        return read_vram_smi()
+    used, total = device
+    if pid:
+        own = NVML.process_memory(pid)
+        if own is not None:
+            return own, total
+    return used, total
 
 
 STATE_COLOR = {
@@ -237,10 +354,10 @@ _STATE_TOOLTIP = {
 }
 
 
-def _get_prop(iface: QDBusInterface, name: str) -> str:
-    """Read one unit property via D-Bus Properties.Get, unwrapping the QDBusVariant.
+def _get_prop(iface: QDBusInterface, name: str, on: str = UNIT_IFACE) -> str:
+    """Read one property via D-Bus Properties.Get, unwrapping the QDBusVariant.
     Returns '' on any error reply (callers treat that as STOPPED)."""
-    reply = iface.call("Get", UNIT_IFACE, name)
+    reply = iface.call("Get", on, name)
     if reply.type() == QDBusMessage.MessageType.ReplyMessage:
         args = reply.arguments()
         if args:
@@ -255,6 +372,17 @@ def get_unit_state(bus: QDBusConnection) -> tuple[str, str]:
     iface = QDBusInterface(MANAGER_SERVICE, unit_object_path(UNIT_NAME),
                            PROPS_IFACE, bus)
     return _get_prop(iface, "ActiveState"), _get_prop(iface, "SubState")
+
+
+def get_main_pid(bus: QDBusConnection) -> int:
+    """PID of the running llama-server process, or 0 if it is not running.
+    Read over the D-Bus connection we already hold rather than shelling out."""
+    iface = QDBusInterface(MANAGER_SERVICE, unit_object_path(UNIT_NAME),
+                           PROPS_IFACE, bus)
+    try:
+        return int(_get_prop(iface, "MainPID", SERVICE_IFACE))
+    except ValueError:
+        return 0
 
 
 def systemctl_run(verb: str) -> None:
@@ -284,13 +412,23 @@ def _relative_to(models_dir: Path, model_abs: str) -> str:
 class Tray(QObject):
     def __init__(self) -> None:
         super().__init__()
+        # Must precede construction: once the app has registered with the
+        # desktop portal, setting the id again is refused with "Connection
+        # already associated with an application ID" — logged every boot.
+        QApplication.setDesktopFileName("aget-state-tray")
         self.app = QApplication.instance() or QApplication(sys.argv)
         self.app.setQuitOnLastWindowClosed(False)
-        self.app.setDesktopFileName("aget-state-tray")
         self._state = VisualState.STOPPED
+        self._main_pid = 0
 
         self.tray = QSystemTrayIcon()
         self.menu = QMenu()
+        # QMenu.clear() deletes the actions but not a QActionGroup parented to
+        # the menu, so building a fresh group per rebuild would accumulate one
+        # dangling group per menu open. Keep exactly one; it drops its actions
+        # automatically as they are destroyed.
+        self.model_group = QActionGroup(self.menu)
+        self.model_group.setExclusive(True)
         self.menu.aboutToShow.connect(self._rebuild_menu)
         self.tray.setContextMenu(self.menu)
         self.tray.activated.connect(self._on_activated)
@@ -340,6 +478,9 @@ class Tray(QObject):
 
     def _apply_state(self, state: VisualState) -> None:
         self._state = state
+        # Re-read on every transition: the PID changes across a restart, and a
+        # stale one would silently attribute another process's VRAM to us.
+        self._main_pid = get_main_pid(self.bus) if state == VisualState.RUNNING else 0
         if state == VisualState.RUNNING:
             self.tray.setToolTip("llama-server · reading VRAM…")
             self._update_vram()
@@ -362,7 +503,7 @@ class Tray(QObject):
 
     def _update_vram(self) -> None:
         name = self._current_display_name()
-        vram = read_vram()
+        vram = read_vram(self._main_pid)
         if vram:
             used, total = vram
             self.tray.setIcon(make_icon(VisualState.RUNNING, "AI", f"{used:.0f}G"))
@@ -378,7 +519,7 @@ class Tray(QObject):
         if state != VisualState.RUNNING:
             return _STATE_TOOLTIP[state]
         name = self._display_name_for(config)
-        vram = read_vram()
+        vram = read_vram(self._main_pid)
         if vram:
             used, total = vram
             return f"llama-server · {name} · {used:.1f} / {total:.1f} GB"
@@ -397,13 +538,11 @@ class Tray(QObject):
         current_abs = current_model(CURRENT_ENV)
         current_rel = _relative_to(config.models_dir, current_abs) if current_abs else ""
         if models:
-            group = QActionGroup(self.menu)
-            group.setExclusive(True)
             for rel in models:
                 act = self.menu.addAction(display_name(config, rel))
                 act.setCheckable(True)
                 act.setChecked(rel == current_rel)
-                act.setActionGroup(group)
+                act.setActionGroup(self.model_group)
                 act.triggered.connect(lambda _checked, r=rel: self._select_model(r))
         else:
             empty = self.menu.addAction("No models found (check models.toml)")
@@ -419,7 +558,8 @@ class Tray(QObject):
     def _select_model(self, rel: str) -> None:
         config = load_config(MODELS_TOML)
         model_abs = str(config.models_dir / rel)
-        write_env(CURRENT_ENV, model_abs, compose_args(config, rel))
+        write_env(CURRENT_ENV, model_abs, compose_args(config, rel),
+                  config.model_bins.get(rel, ""))
         active, sub = get_unit_state(self.bus)
         state = map_state(active, sub)
         if state == VisualState.RUNNING or (state == VisualState.FAILED and sub == "auto-restart"):

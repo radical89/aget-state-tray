@@ -4,7 +4,9 @@ After=network.target
 
 [Service]
 EnvironmentFile=-%h/.config/llama-server/current.env
-ExecStart=%h/llama-mtp/build/bin/llama-server --model ${LLAMA_MODEL} $LLAMA_ARGS
+# LLAMA_BIN (optional, from a model's `bin =` in models.toml) picks another
+# llama-server build; $$ passes a literal $ through systemd to sh.
+ExecStart=/bin/sh -c 'exec "$${LLAMA_BIN:-%h/llama-mtp/build/bin/llama-server}" --model "$$LLAMA_MODEL" $$LLAMA_ARGS'
 Restart=on-failure
 RestartSec=10
 
